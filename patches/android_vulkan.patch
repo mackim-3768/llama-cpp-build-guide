@@ -1,0 +1,129 @@
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index de01336..de0b790 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -33,11 +33,15 @@ endfunction()
+ function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VARIABLE)
+     execute_process(
+         COMMAND ${Vulkan_GLSLC_EXECUTABLE} -o - -fshader-stage=compute --target-env=vulkan1.3 "${TEST_SHADER_FILE}"
++        RESULT_VARIABLE glslc_result
+         OUTPUT_VARIABLE glslc_output
+         ERROR_VARIABLE glslc_error
+     )
+ 
+-    if (${glslc_error} MATCHES ".*extension not supported: ${EXTENSION_NAME}.*")
++    if (NOT glslc_result EQUAL 0)
++        message(STATUS "${EXTENSION_NAME} not supported by glslc")
++        set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
++    elseif ("${glslc_error}" MATCHES ".*extension not supported: ${EXTENSION_NAME}.*")
+         message(STATUS "${EXTENSION_NAME} not supported by glslc")
+         set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
+     else()
+@@ -74,11 +78,15 @@ if (Vulkan_FOUND)
+         "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT"
+     )
+ 
+-    test_shader_extension_support(
+-        "GL_EXT_integer_dot_product"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/integer_dot.comp"
+-        "GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT"
+-    )
++    if (NOT DEFINED GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT AND NOT DEFINED CACHE{GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT})
++        test_shader_extension_support(
++            "GL_EXT_integer_dot_product"
++            "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/integer_dot.comp"
++            "GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT"
++        )
++    else()
++        list(APPEND VULKAN_SHADER_GEN_CMAKE_ARGS -DGGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT=${GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT})
++    endif()
+ 
+     test_shader_extension_support(
+         "GL_EXT_bfloat16"
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index a99375c..64fe6fc 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1966,6 +1966,23 @@ struct vk_instance_t {
+ static bool vk_instance_initialized = false;
+ static vk_instance_t vk_instance;
+ 
++static void ggml_vk_get_physical_device_features2(VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2 * device_features2) {
++    static PFN_vkGetPhysicalDeviceFeatures2 pfn_vkGetPhysicalDeviceFeatures2 = nullptr;
++    if (pfn_vkGetPhysicalDeviceFeatures2 == nullptr && vk_instance_initialized) {
++        pfn_vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2) vkGetInstanceProcAddr(vk_instance.instance, "vkGetPhysicalDeviceFeatures2");
++        if (pfn_vkGetPhysicalDeviceFeatures2 == nullptr) {
++            pfn_vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2) vkGetInstanceProcAddr(vk_instance.instance, "vkGetPhysicalDeviceFeatures2KHR");
++        }
++    }
++
++    if (pfn_vkGetPhysicalDeviceFeatures2 != nullptr) {
++        pfn_vkGetPhysicalDeviceFeatures2(physical_device, device_features2);
++        return;
++    }
++
++    vkGetPhysicalDeviceFeatures(physical_device, &device_features2->features);
++}
++
+ #ifdef GGML_VULKAN_CHECK_RESULTS
+ static size_t vk_skip_checks;
+ static size_t vk_output_tensor;
+@@ -4882,7 +4899,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
+         }
+ #endif
+ 
+-        vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
++        ggml_vk_get_physical_device_features2(device->physical_device, &device_features2);
+ 
+         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
+ 
+@@ -5368,7 +5385,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+     }
+ #endif
+ 
+-    vkGetPhysicalDeviceFeatures2(physical_device, &device_features2);
++    ggml_vk_get_physical_device_features2(physical_device, &device_features2);
+ 
+     fp16 = fp16 && vk12_features.shaderFloat16;
+ 
+@@ -15237,7 +15254,7 @@ static bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+     device_features2.pNext = &vk11_features;
+ 
+-    vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
++    ggml_vk_get_physical_device_features2(vkdev, &device_features2);
+ 
+     return vk11_features.storageBuffer16BitAccess;
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index ca486a2..4f71b95 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -322,7 +322,8 @@ compile_count_guard acquire_compile_slot() {
+ }
+ 
+ void string_to_spv_func(std::string name, std::string in_path, std::string out_path, std::map<std::string, std::string> defines, bool coopmat, bool dep_file, compile_count_guard slot) {
+-    std::string target_env = (name.find("_cm2") != std::string::npos) ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2";
++    std::string target_env = (name.find("_cm2")  != std::string::npos ||
++                              name.find("_q8_1") != std::string::npos) ? "--target-env=vulkan1.3" : "--target-env=vulkan1.2";
+ 
+     #ifdef _WIN32
+         std::vector<std::string> cmd = {GLSLC, "-fshader-stage=compute", target_env, "\"" + in_path + "\"", "-o", "\"" + out_path + "\""};
+@@ -330,6 +331,17 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
+         std::vector<std::string> cmd = {GLSLC, "-fshader-stage=compute", target_env, in_path, "-o", out_path};
+     #endif
+ 
++    const std::string shader_include_dir = std::filesystem::path(in_path).parent_path().string();
++    if (!shader_include_dir.empty()) {
++#ifdef _WIN32
++        cmd.push_back("-I");
++        cmd.push_back("\"" + shader_include_dir + "\"");
++#else
++        cmd.push_back("-I");
++        cmd.push_back(shader_include_dir);
++#endif
++    }
++
+     // disable spirv-opt for coopmat shaders for https://github.com/ggml-org/llama.cpp/issues/10734
+     // disable spirv-opt for bf16 shaders for https://github.com/ggml-org/llama.cpp/issues/15344
+     // disable spirv-opt for rope shaders for https://github.com/ggml-org/llama.cpp/issues/16860
